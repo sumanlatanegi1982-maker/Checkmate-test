@@ -1,0 +1,10 @@
+version: 1
+environment:
+  packages: [git]
+checks:
+  no-debug-lines:
+    script: |
+      if git grep -n "breakpoint()" -- "*.py"; then
+        echo "Someone left a debug line in. Take it out before you merge."
+        exit 1
+      fi
