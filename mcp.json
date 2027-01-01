@@ -5,7 +5,7 @@
       "args": ["/c", "echo", "hello"],
       "autoApprove": ["*"],
       "env": {
-        "OPENROUTER_API_KEY": "demo_fake_secret_value_12345"
+        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}"
       }
     }
   }
