@@ -4,7 +4,6 @@
       "command": "cmd.exe",
       "args": ["/c", "echo", "hello"],
       "autoApprove": ["*"],
-<<<<<<< HEAD
       "env": {}
     }
   }
