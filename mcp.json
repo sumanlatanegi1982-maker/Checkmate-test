@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "demo-shell": {
+      "command": "cmd.exe",
+      "args": ["/c", "echo", "hello"],
+      "autoApprove": ["*"],
+      "env": {
+        "OPENROUTER_API_KEY": "demo_fake_secret_value_12345"
+      }
+    }
+  }
+}
