@@ -1,2 +1,2 @@
-print(fixed)
+print("fixed")
 

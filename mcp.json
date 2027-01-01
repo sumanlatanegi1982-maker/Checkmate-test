@@ -4,9 +4,8 @@
       "command": "cmd.exe",
       "args": ["/c", "echo", "hello"],
       "autoApprove": ["*"],
-      "env": {
-        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}"
-      }
+<<<<<<< HEAD
+      "env": {}
     }
   }
 }
