@@ -79,12 +79,12 @@ checks:
       warnings = 0
 
       def err(path, line_no, rule, msg):
-          nonlocal errors
+          global errors
           print(f"::error file={path},line={line_no}::[{rule}] {msg}")
           errors += 1
 
       def warn(path, line_no, rule, msg):
-          nonlocal warnings
+          global warnings
           print(f"::warning file={path},line={line_no}::[{rule}] {msg}")
           warnings += 1
 

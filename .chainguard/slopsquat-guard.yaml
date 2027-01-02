@@ -96,7 +96,7 @@ checks:
       cache = {}
 
       def report(registry, path, line_no, pkg):
-          nonlocal errors, warnings, checked
+          global errors, warnings, checked
           key = (registry, pkg.lower())
           if key not in cache:
               cache[key] = check_pypi(pkg) if registry == "PyPI" else check_npm(pkg)
