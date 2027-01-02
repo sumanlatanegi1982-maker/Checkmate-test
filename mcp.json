@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "demo-shell": {
+      "command": "echo",
+      "args": ["hello"],
+      "env": {}
+    }
+  }
+}

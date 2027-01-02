@@ -1,0 +1,148 @@
+version: 1
+environment:
+  packages: [python-3.13]
+checks:
+  slopsquat-check:
+    shell: python-3.13
+    when:
+      changed:
+        - "requirements*.txt"
+        - "**/requirements*.txt"
+        - "package.json"
+        - "**/package.json"
+        - ".chainguard/slopsquat-guard.yaml"
+    network:
+      egress:
+        - pypi.org:443
+        - registry.npmjs.org:443
+      policy: deny
+    script: |
+      import datetime
+      import json
+      import os
+      import re
+      import sys
+      import urllib.error
+      import urllib.parse
+      import urllib.request
+
+      MIN_AGE_DAYS = 30
+      SKIP_DIRS = {".git", ".chainguard", ".agent", "node_modules", ".venv", "venv", "__pycache__"}
+      REQ_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
+      PEP503_RE = re.compile(r"[-_.]+")
+      LOCAL_PREFIXES = (
+          "file:", "link:", "workspace:", "git+", "http://",
+          "https://", "npm:", "github:", "gitlab:", "bitbucket:",
+      )
+      HEADERS = {"Accept": "application/json", "User-Agent": "chainguard-slopsquat-guard/1.0"}
+      NOW = datetime.datetime.now(datetime.timezone.utc)
+
+      def parse_iso(ts):
+          return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+      def check_pypi(pkg):
+          norm = PEP503_RE.sub("-", pkg).lower()
+          url = f"https://pypi.org/pypi/{urllib.parse.quote(norm, safe='')}/json"
+          req = urllib.request.Request(url, headers=HEADERS)
+          try:
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  data = json.load(resp)
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  return "missing", None
+              return "error", f"HTTP {exc.code}"
+          except Exception as exc:
+              return "error", str(exc)
+
+          dates = []
+          for files in data.get("releases", {}).values():
+              for item in files:
+                  ts = item.get("upload_time_iso_8601")
+                  if ts:
+                      dates.append(parse_iso(ts))
+          if not dates:
+              return "ok", None
+          return "ok", (NOW - min(dates)).days
+
+      def check_npm(pkg):
+          encoded = urllib.parse.quote(pkg, safe="@")
+          url = f"https://registry.npmjs.org/{encoded}"
+          req = urllib.request.Request(url, headers=HEADERS)
+          try:
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  data = json.load(resp)
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  return "missing", None
+              return "error", f"HTTP {exc.code}"
+          except Exception as exc:
+              return "error", str(exc)
+
+          created = data.get("time", {}).get("created")
+          if not created:
+              return "ok", None
+          return "ok", (NOW - parse_iso(created)).days
+
+      def find_line(lines, token):
+          needle = f'"{token}"'
+          for idx, line in enumerate(lines, start=1):
+              if needle in line:
+                  return idx
+          return 1
+
+      errors = 0
+      warnings = 0
+      checked = 0
+      cache = {}
+
+      def report(registry, path, line_no, pkg):
+          global errors, warnings, checked
+          key = (registry, pkg.lower())
+          if key not in cache:
+              cache[key] = check_pypi(pkg) if registry == "PyPI" else check_npm(pkg)
+          status, detail = cache[key]
+          checked += 1
+          if status == "missing":
+              print(f"::error file={path},line={line_no}::[slopsquat-{registry.lower()}] Package '{pkg}' does not exist on {registry}. Likely AI-hallucinated or typoed — remove it before merging.")
+              errors += 1
+          elif status == "ok" and detail is not None and detail < MIN_AGE_DAYS:
+              print(f"::warning file={path},line={line_no}::[new-package-{registry.lower()}] Package '{pkg}' was created only {detail} day(s) ago on {registry}. Verify the publisher before installing.")
+              warnings += 1
+          elif status == "error":
+              print(f"::warning file={path},line={line_no}::[registry-error] Could not verify '{pkg}' on {registry}: {detail}")
+              warnings += 1
+
+      for root, dirs, files in os.walk("."):
+          dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+          for fname in files:
+              rel = os.path.relpath(os.path.join(root, fname), ".").replace(os.sep, "/")
+              if re.fullmatch(r"requirements.*\.txt", fname):
+                  with open(rel, "r", encoding="utf-8", errors="ignore") as f:
+                      for line_no, raw in enumerate(f, start=1):
+                          line = raw.split("#", 1)[0].strip()
+                          if not line or line.startswith("-") or " @ " in line or "://" in line:
+                              continue
+                          m = REQ_NAME_RE.match(line)
+                          if m:
+                              report("PyPI", rel, line_no, m.group(1))
+              elif fname == "package.json":
+                  with open(rel, "r", encoding="utf-8", errors="ignore") as f:
+                      text = f.read()
+                  lines = text.splitlines()
+                  try:
+                      data = json.loads(text)
+                  except json.JSONDecodeError as exc:
+                      print(f"::warning file={rel},line=1::[invalid-json] Could not parse package.json: {exc}")
+                      warnings += 1
+                      continue
+                  for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+                      deps = data.get(section)
+                      if not isinstance(deps, dict):
+                          continue
+                      for pkg, spec in deps.items():
+                          if isinstance(spec, str) and spec.strip().startswith(LOCAL_PREFIXES):
+                              continue
+                          report("npm", rel, find_line(lines, pkg), pkg)
+
+      print(f"Checked {checked} package reference(s): {errors} error(s), {warnings} warning(s).")
+      sys.exit(1 if errors else 0)

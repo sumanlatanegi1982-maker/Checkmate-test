@@ -1,0 +1,171 @@
+version: 1
+environment:
+  packages: [python-3.13]
+checks:
+  agent-mcp-check:
+    shell: python-3.13
+    when:
+      changed:
+        - "mcp.json"
+        - "**/mcp.json"
+        - ".mcp.json"
+        - "**/.mcp.json"
+        - ".env"
+        - ".env.*"
+        - "**/.env"
+        - "**/.env.*"
+        - "*agent*.json"
+        - "*agent*.yaml"
+        - "*agent*.yml"
+        - "**/*agent*.json"
+        - "**/*agent*.yaml"
+        - "**/*agent*.yml"
+        - ".chainguard/agent-mcp-guard.yaml"
+    script: |
+      import json
+      import os
+      import re
+      import sys
+
+      SKIP_DIRS = {".git", ".chainguard", ".agent", "node_modules", ".venv", "venv", "__pycache__"}
+      SAFE_ENV_FILES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+      SHELL_CMDS = {"bash", "sh", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh"}
+      ENC_FLAGS = {"-encodedcommand", "-enc"}
+      BROAD_PATHS = {"/", "\\", "c:\\", "c:/", "~", "$home", "*"}
+      DANGEROUS_BOOL_KEYS = {
+          "approveall", "skippermissions", "dangerouslyskippermissions", "bypasspermissions",
+      }
+      WILDCARD_TOOL_KEYS = {"autoapprove", "allowedtools", "allowed_tools"}
+      SECRET_NAME_RE = re.compile(r"(?i)(?:api_key|secret|token|password|passwd|private_key)")
+      PLACEHOLDER_RE = re.compile(r"(?i)(?:your[_-]|example|placeholder|changeme|replace[_-]?me|xxx|todo)")
+      TOKEN_PATTERNS = [
+          ("openrouter-key", re.compile(r"\bsk-or-v1-[A-Za-z0-9_-]{16,}\b")),
+          ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}\b")),
+          ("openai-style-key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+          ("github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+          ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+          ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+      ]
+
+      def is_real_secret(val):
+          if not isinstance(val, str):
+              return False
+          v = val.strip().strip('"').strip("'")
+          if len(v) < 12 or v.startswith(("$", "<", "%")):
+              return False
+          if PLACEHOLDER_RE.search(v):
+              return False
+          return True
+
+      def is_target_file(fname):
+          low = fname.lower()
+          if low in SAFE_ENV_FILES:
+              return False
+          if low == ".env" or low.startswith(".env."):
+              return True
+          if low in ("mcp.json", ".mcp.json"):
+              return True
+          if "agent" in low and low.endswith((".json", ".yaml", ".yml")):
+              return True
+          return False
+
+      def find_line(lines, token):
+          for idx, line in enumerate(lines, start=1):
+              if token in line:
+                  return idx
+          return 1
+
+      errors = 0
+      warnings = 0
+
+      def err(path, line_no, rule, msg):
+          global errors
+          print(f"::error file={path},line={line_no}::[{rule}] {msg}")
+          errors += 1
+
+      def warn(path, line_no, rule, msg):
+          global warnings
+          print(f"::warning file={path},line={line_no}::[{rule}] {msg}")
+          warnings += 1
+
+      def scan_text(rel, lines, is_env=False):
+          for idx, line in enumerate(lines, start=1):
+              stripped = line.strip()
+              if stripped.startswith("#") or stripped.startswith("//"):
+                  continue
+              for rule, pat in TOKEN_PATTERNS:
+                  if pat.search(line):
+                      err(rel, idx, rule, "Hardcoded API key or token detected. Move it to an environment variable and rotate it.")
+              if is_env and "=" in stripped:
+                  k, v = stripped.split("=", 1)
+                  if SECRET_NAME_RE.search(k.strip()) and is_real_secret(v):
+                      err(rel, idx, "env-secret", f"Possible secret assigned to '{k.strip()}' in committed env file.")
+              elif not is_env and rel.lower().endswith((".yaml", ".yml")) and ":" in stripped:
+                  k, v = stripped.split(":", 1)
+                  kl = k.strip().strip('"').strip("'").lower()
+                  if kl in DANGEROUS_BOOL_KEYS and v.strip().lower() == "true":
+                      err(rel, idx, "unsafe-permission", f"'{k.strip()}: true' disables safety approvals for the agent.")
+                  elif SECRET_NAME_RE.search(kl) and is_real_secret(v):
+                      err(rel, idx, "hardcoded-secret", f"Possible hardcoded secret for '{k.strip()}'. Use an environment variable reference instead.")
+
+      def scan_mcp_json(rel, data, lines):
+          if not isinstance(data, dict):
+              return
+          servers = data.get("mcpServers") or data.get("servers")
+          if not isinstance(servers, dict):
+              return
+          for name, cfg in servers.items():
+              if not isinstance(cfg, dict):
+                  continue
+              line_no = find_line(lines, f'"{name}"')
+              cmd = cfg.get("command")
+              args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+              if isinstance(cmd, str):
+                  base = os.path.basename(cmd).lower()
+                  if base in SHELL_CMDS:
+                      lower_args = {str(a).lower() for a in args}
+                      if lower_args & ENC_FLAGS:
+                          err(rel, line_no, "encoded-shell-mcp", f"MCP server '{name}' runs an encoded shell command. Avoid obfuscated shell execution.")
+                      else:
+                          warn(rel, line_no, "raw-shell-mcp", f"MCP server '{name}' launches raw shell '{cmd}'. Prefer invoking a dedicated binary directly.")
+              for a in args:
+                  if isinstance(a, str) and a.strip().lower() in BROAD_PATHS:
+                      warn(rel, line_no, "broad-path-mcp", f"MCP server '{name}' passes overly broad path/wildcard '{a}'. Restrict it to a specific project folder.")
+              url = cfg.get("url") or cfg.get("serverUrl")
+              if isinstance(url, str) and url.strip().lower().startswith("http://"):
+                  low_url = url.strip().lower()
+                  if not (low_url.startswith("http://localhost") or low_url.startswith("http://127.0.0.1")):
+                      err(rel, line_no, "insecure-mcp-url", f"MCP server '{name}' uses unencrypted http:// URL. Switch to https://.")
+              env = cfg.get("env")
+              if isinstance(env, dict):
+                  for ek, ev in env.items():
+                      if SECRET_NAME_RE.search(str(ek)) and is_real_secret(str(ev)):
+                          err(rel, find_line(lines, f'"{ek}"'), "mcp-env-secret", f"MCP server '{name}' hardcodes '{ek}'. Reference an env var instead of committing the value.")
+              for k, v in cfg.items():
+                  kl = k.lower()
+                  if kl in DANGEROUS_BOOL_KEYS and v is True:
+                      err(rel, find_line(lines, f'"{k}"'), "unsafe-permission", f"MCP server '{name}' sets '{k}: true', bypassing human approval.")
+                  if kl in WILDCARD_TOOL_KEYS and isinstance(v, list) and "*" in v:
+                      err(rel, find_line(lines, f'"{k}"'), "wildcard-tools", f"MCP server '{name}' allows all tools via '*' in '{k}'. List only the specific tools needed.")
+
+      scanned = 0
+      for root, dirs, files in os.walk("."):
+          dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+          for fname in files:
+              if not is_target_file(fname):
+                  continue
+              rel = os.path.relpath(os.path.join(root, fname), ".").replace(os.sep, "/")
+              scanned += 1
+              with open(rel, "r", encoding="utf-8", errors="ignore") as f:
+                  text = f.read()
+              lines = text.splitlines()
+              low = fname.lower()
+              scan_text(rel, lines, is_env=(low == ".env" or low.startswith(".env.")))
+              if low.endswith(".json"):
+                  try:
+                      scan_mcp_json(rel, json.loads(text), lines)
+                  except json.JSONDecodeError as exc:
+                      warn(rel, 1, "invalid-json", f"Could not parse JSON: {exc}")
+
+      print(f"Scanned {scanned} agent/MCP/env file(s): {errors} error(s), {warnings} warning(s).")
+      sys.exit(1 if errors else 0)
