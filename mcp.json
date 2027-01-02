@@ -1,9 +1,8 @@
 {
   "mcpServers": {
     "demo-shell": {
-      "command": "cmd.exe",
-      "args": ["/c", "echo", "hello"],
-      "autoApprove": ["*"],
+      "command": "echo",
+      "args": ["hello"],
       "env": {}
     }
   }
